@@ -27,7 +27,7 @@
 
 <h2>Features</h2>
 <ul>
-  <li><b>Server list with discovery</b> — configured server + SSDP-discovered DLNA servers (via local proxy) + native Samsung allshare devices on Tizen</li>
+  <li><b>Automatic discovery, zero configuration</b> — SSDP multicast on all interfaces + subnet sweep finds DLNA servers; mDNS/DNS-SD finds NAS devices themselves (model, SMB/DSM services) even when DLNA is off; manual <b>Scan</b> button + native Samsung allshare on Tizen</li>
   <li><b>Folder browsing</b> — UPnP ContentDirectory over SOAP, breadcrumb navigation, folders first, then files</li>
   <li><b>Video &amp; audio playback</b> — straight from the NAS, with Range/seek support through the proxy</li>
   <li><b>Photo viewer</b> — fullscreen image overlay, Back/Esc closes it</li>
@@ -64,7 +64,8 @@
 <table>
 <tr><th>Endpoint</th><th>Description</th></tr>
 <tr><td><code>GET /health</code></td><td>Health check</td></tr>
-<tr><td><code>GET /discover?host=x.x.x.x</code></td><td>SSDP discovery of DLNA MediaServers (JSON); unicast hint recommended — multicast often fails on Windows networks</td></tr>
+<tr><td><code>GET /discover[?host=x.x.x.x][&amp;sweep=1][&amp;refresh=1]</code></td><td>SSDP discovery of DLNA servers (JSON): multicast on <i>every</i> interface + optional subnet sweep — zero-config even where multicast is filtered</td></tr>
+<tr><td><code>GET /devices[?host=x.x.x.x][&amp;refresh=1]</code></td><td>mDNS/DNS-SD discovery of NAS devices (JSON): name, ip, model, advertised services (SMB, DSM web, ...). Multicast + unicast sweep (responders answer unicast queries on port 5353)</td></tr>
 <tr><td><code>ANY /proxy/&lt;target-url&gt;</code></td><td>CORS + Private-Network-Access forward proxy (target raw or URL-encoded); Range headers forwarded for video seeking</td></tr>
 <tr><td><code>GET /nas_media.js</code></td><td>Serves the plugin locally (alternative to this HTTPS URL)</td></tr>
 </table>

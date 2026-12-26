@@ -10,7 +10,7 @@ Merged [Lampa](https://lampa.mx) plugin for browsing and playing media from a DL
 
 ## Features
 
-- **Server list with discovery** — manually configured server + SSDP-discovered DLNA MediaServers (via the local proxy) + native Samsung allshare devices on Tizen
+- **Automatic discovery, zero configuration** — SSDP multicast on every interface + subnet sweep (unicast M-SEARCH to all hosts of local /24 subnets) finds DLNA servers; mDNS/DNS-SD finds NAS devices themselves (name, ip, SMB/DSM services) even when the DLNA package is off; manual Scan button (bypasses the proxy cache); native Samsung allshare on Tizen
 - **Folder browsing** — UPnP `ContentDirectory#Browse` over SOAP, breadcrumb header, folders first then files
 - **Video & audio playback** — via `Lampa.Player`, Range requests forwarded through the proxy for seeking
 - **Photo viewer** — fullscreen overlay, Back/Esc closes it
@@ -51,7 +51,8 @@ Endpoints:
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Health check |
-| `GET /discover?host=x.x.x.x` | SSDP discovery of DLNA MediaServers (JSON). Unicast hint recommended — multicast often fails on Windows/NAS networks |
+| `GET /discover[?host=x.x.x.x][&sweep=1][&refresh=1]` | SSDP discovery of DLNA MediaServers (JSON). Multicast M-SEARCH on **every** interface + optional subnet sweep — zero-config even where multicast is filtered |
+| `GET /devices[?host=x.x.x.x][&refresh=1]` | mDNS/DNS-SD discovery of NAS devices (JSON): name, host, ip, model, services. Multicast on all interfaces + unicast sweep (responders answer unicast queries on 5353 per RFC 6762) |
 | `ANY /proxy/<target-url>` | Forward proxy (target raw or URL-encoded, `http://` optional). Forwards SOAP headers and `Range` for video seeking. Private/LAN hosts only by default |
 | `GET /<file>.js` | Serves plugin files from `plugin/` (local alternative to the HTTPS URL) |
 

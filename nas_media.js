@@ -205,27 +205,71 @@
     };
   }
 
-  /* ================= discovery (via proxy SSDP) ================= */
+  /* ================= discovery (via proxy: SSDP + mDNS) ================= */
+
+  /** Build a proxy discovery URL with host hint / sweep / refresh params */
+  function discoveryUrl(path, refresh) {
+    var origin = proxyOrigin();
+    if (!origin) return '';
+    var host = hostOf(serverAddress());
+    var params = [];
+    if (path === '/discover') params.push('sweep=1'); // subnet sweep: zero-config discovery
+    if (host) params.push('host=' + encodeURIComponent(host));
+    if (refresh) params.push('refresh=1');
+    return origin + path + (params.length ? '?' + params.join('&') : '');
+  }
 
   /**
-   * Ask the local proxy to perform SSDP discovery.
-   * Unicast M-SEARCH is sent to the configured server host (multicast often
-   * does not work on Windows/NAS networks), multicast is tried as well.
+   * SSDP discovery of DLNA MediaServers via the local proxy.
+   * The proxy multicasts on every interface and (sweep=1) unicasts M-SEARCH
+   * to every host of the local subnets — so discovery works with zero
+   * configuration even where multicast is filtered.
    */
-  function discoverServers(cb) {
-    var origin = proxyOrigin();
-    if (!origin) { cb([]); return; }
-
-    var host = hostOf(serverAddress());
-    var url = origin + '/discover' + (host ? '?host=' + encodeURIComponent(host) : '');
+  function discoverServers(cb, refresh) {
+    var url = discoveryUrl('/discover', refresh);
+    if (!url) { cb([]); return; }
 
     $.ajax({
       url: url,
       dataType: 'json',
-      timeout: 10000,
+      timeout: 15000,
       success: function (list) { cb(Array.isArray(list) ? list : []); },
       error: function () { cb([]); }
     });
+  }
+
+  /** mDNS/DNS-SD discovery of NAS devices themselves (model, SMB/DSM services) */
+  function discoverDevices(cb, refresh) {
+    var url = discoveryUrl('/devices', refresh);
+    if (!url) { cb([]); return; }
+
+    $.ajax({
+      url: url,
+      dataType: 'json',
+      timeout: 15000,
+      success: function (list) { cb(Array.isArray(list) ? list : []); },
+      error: function () { cb([]); }
+    });
+  }
+
+  /** Short label for an mDNS service type ('' = not worth showing) */
+  function serviceLabel(type) {
+    var t = (type || '').toLowerCase();
+    if (t.indexOf('_smb') === 0) return 'SMB';
+    if (t.indexOf('_https') === 0) return 'HTTPS';
+    if (t.indexOf('_http') === 0) return 'HTTP';
+    if (t.indexOf('_ssh') === 0) return 'SSH';
+    if (t.indexOf('_ftp') === 0) return 'FTP';
+    return '';
+  }
+
+  function deviceServiceLabels(device) {
+    var labels = [];
+    ((device && device.services) || []).forEach(function (s) {
+      var l = serviceLabel(s.type);
+      if (l && labels.indexOf(l) === -1) labels.push(l);
+    });
+    return labels;
   }
 
   /* ================= fuzzy title matching (from Synology NAS plugin) ================= */
@@ -321,6 +365,7 @@
     var body = html.find('.nas-media-main__body');
     var scroll, tree = null, photo = null;
     var servers = [];
+    var infoDevices = []; // mDNS devices without a DLNA server
     var mode = 'servers'; // 'servers' | 'browse'
     var discovering = false;
     var self = this;
@@ -336,11 +381,12 @@
 
     /* ----- server list ----- */
 
-    this.drawServers = function () {
+    this.drawServers = function (refresh) {
       var _this = this;
       mode = 'servers';
       tree = null;
       servers = [];
+      infoDevices = [];
 
       // 1. manually configured server
       var conf = serverAddress();
@@ -368,10 +414,12 @@
 
       drawServerCards.call(this);
 
-      // 3. SSDP discovery through the local proxy (async)
+      // 3. discovery through the local proxy (async, both run in parallel):
+      //    SSDP finds DLNA servers, mDNS finds NAS devices themselves
       if (proxyOrigin()) {
         discovering = true;
         drawServerCards.call(this); // shows "searching" row if list is empty
+
         discoverServers(function (found) {
           discovering = false;
           found.forEach(function (d) {
@@ -391,9 +439,31 @@
             }
           });
           if (mode === 'servers') drawServerCards.call(_this);
-        });
+        }, refresh);
+
+        discoverDevices(function (devices) {
+          mergeDevices(devices);
+          if (mode === 'servers') drawServerCards.call(_this);
+        }, refresh);
       }
     };
+
+    /** Merge mDNS devices: enrich matching servers, collect the rest as info cards */
+    function mergeDevices(devices) {
+      (devices || []).forEach(function (dev) {
+        if (!dev || !dev.ip) return;
+        var match = servers.find(function (s) {
+          return s.address === dev.ip || s.address.indexOf(dev.ip + ':') === 0;
+        });
+        if (match) {
+          match.mdns = dev;
+          // rename only if the card still shows the raw address (SSDP didn't rename it)
+          if (match.name === match.address && dev.name) match.name = dev.name;
+        } else {
+          infoDevices.push(dev);
+        }
+      });
+    }
 
     function drawServerCards() {
       scroll.clear();
@@ -413,7 +483,10 @@
       servers.forEach(function (server) {
         var item = Lampa.Template.js('nas_media_device');
         item.find('.nas-media-device__name').text(server.name);
-        item.find('.nas-media-device__ip').text(server.address);
+        var ipText = server.address;
+        var labels = server.mdns ? deviceServiceLabels(server.mdns) : [];
+        if (labels.length) ipText += ' · ' + labels.join(', ');
+        item.find('.nas-media-device__ip').text(ipText);
         item.on('hover:enter', function () {
           tree = {
             server: server,
@@ -421,6 +494,20 @@
           };
           mode = 'browse';
           displayFolder();
+        });
+        item.on('hover:focus', function () { scroll.update(item); });
+        scroll.append(item);
+      });
+
+      // mDNS devices without a DLNA server — info cards, not browsable
+      infoDevices.forEach(function (dev) {
+        var item = Lampa.Template.js('nas_media_device');
+        item.addClass('nas-media-device--info');
+        item.find('.nas-media-device__name').text(dev.name || dev.host || dev.ip);
+        var labels = deviceServiceLabels(dev);
+        item.find('.nas-media-device__ip').text((dev.ip || '') + (labels.length ? ' · ' + labels.join(', ') : ''));
+        item.on('hover:enter', function () {
+          Lampa.Noty.show(translate('nas_media_no_dlna') + (labels.length ? ' (' + labels.join(', ') + ')' : ''), { time: 5000 });
         });
         item.on('hover:focus', function () { scroll.update(item); });
         scroll.append(item);
@@ -561,6 +648,12 @@
         allItem.html(ICON.device + '<span></span>');
         allItem.find('span').text(translate('nas_media_all_devices'));
         nav.push(allItem);
+
+        // manual rescan (bypasses the proxy discovery cache)
+        var scanBtn = $('<div class="nas-media-head__scan selector"></div>');
+        scanBtn.text('\u21BB ' + translate('nas_media_scan'));
+        scanBtn.on('hover:enter', function () { self.drawServers(true); });
+        nav.push(scanBtn);
       }
 
       nav.forEach(function (el, i) {
@@ -866,6 +959,15 @@
       },
       nas_media_unsupported: {
         en: 'Unsupported file type', ru: 'Неподдерживаемый тип файла', uk: 'Непідтримуваний тип файлу', zh: '不支持的文件类型'
+      },
+      nas_media_scan: {
+        en: 'Scan', ru: 'Сканировать', uk: 'Сканувати', zh: '扫描'
+      },
+      nas_media_no_dlna: {
+        en: 'No DLNA Media Server detected on this device',
+        ru: 'На этом устройстве не обнаружен DLNA-медиасервер',
+        uk: 'На цьому пристрої не виявлено DLNA-медіасервер',
+        zh: '在此设备上未检测到 DLNA 媒体服务器'
       }
     });
 
@@ -935,6 +1037,9 @@
       '.nas-media-head__device>svg{width:1.5em !important;height:1.5em !important;margin-right:1em;vertical-align:middle;opacity:.5}' +
       '.nas-media-head__split{padding:0;margin:0;overflow:inherit}' +
       '.nas-media-head__split::before{content:"";display:block;width:.3em;height:.3em;border-right:.2em solid #fff;border-bottom:.2em solid #fff;transform:rotate(-45deg);opacity:.5;margin-top:.15em}' +
+      '.nas-media-head__scan{background-color:#2f4f2f;font-weight:600}' +
+      '.nas-media-device--info{opacity:.55}' +
+      '.nas-media-device--info .nas-media-device__body{background-color:#333}' +
       '.nas-media-device{float:left;width:33.3%;padding:1.5em;line-height:1.4}' +
       '.nas-media-device__body{background-color:#404040;border-radius:1em;padding:1.5em;position:relative;min-height:12.5em}' +
       '.nas-media-device__name{font-weight:600;font-size:1.4em;margin-bottom:.4em;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}' +
