@@ -17,14 +17,15 @@
  *
  * Settings (Lampa -> Settings -> NAS Media):
  *   nas_media_server  DLNA server host:port      (default 192.168.1.130:50001)
- *   nas_media_proxy   proxy base URL             (default 127.0.0.1:9118/proxy, empty = direct)
+ *   nas_media_proxy   optional local proxy       (default EMPTY = direct DLNA;
+ *                       only needed for desktop browsers, e.g. 127.0.0.1:9118/proxy)
  *   nas_media_folder  folder path for card search (default "" = DLNA root)
  */
 (function () {
   'use strict';
 
   var PLUGIN_ID = 'nas_media';
-  var VERSION = '1.2.0';
+  var VERSION = '1.3.0';
 
   /* ================= configuration helpers ================= */
 
@@ -39,7 +40,10 @@
   }
 
   function proxyBase() {
-    var p = storeGet('nas_media_proxy', '127.0.0.1:9118/proxy');
+    // default: empty = DIRECT DLNA connection to the NAS (no helper service).
+    // A local proxy is only needed for desktop browsers (CORS); TV/box WebViews
+    // and Tizen allshare talk to the NAS directly.
+    var p = storeGet('nas_media_proxy', '');
     if (!p) return '';
     if (p.indexOf('http') === -1) p = 'http://' + p;
     return p.replace(/\/+$/, '');
@@ -1184,8 +1188,8 @@
         });
         Lampa.SettingsApi.addParam({
           component: PLUGIN_ID + '_config',
-          param: { name: 'nas_media_proxy', type: 'input', placeholder: '', values: '', default: '127.0.0.1:9118/proxy' },
-          field: { name: 'Proxy address', description: 'For example, 127.0.0.1:9118/proxy — leave empty for direct connection' }
+          param: { name: 'nas_media_proxy', type: 'input', placeholder: '', values: '', default: '' },
+          field: { name: 'Proxy address (optional)', description: 'Leave EMPTY for direct DLNA (TV/box). Only for desktop browsers: e.g. 127.0.0.1:9118/proxy' }
         });
         Lampa.SettingsApi.addParam({
           component: PLUGIN_ID + '_config',
