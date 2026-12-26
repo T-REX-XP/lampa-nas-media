@@ -24,7 +24,7 @@
   'use strict';
 
   var PLUGIN_ID = 'nas_media';
-  var VERSION = '1.1.0';
+  var VERSION = '1.2.0';
 
   /* ================= configuration helpers ================= */
 
@@ -227,28 +227,41 @@
    */
   function discoverServers(cb, refresh) {
     var url = discoveryUrl('/discover', refresh);
-    if (!url) { cb([]); return; }
+    if (!url) { cb([], false); return; }
 
     $.ajax({
       url: url,
       dataType: 'json',
       timeout: 15000,
-      success: function (list) { cb(Array.isArray(list) ? list : []); },
-      error: function () { cb([]); }
+      success: function (list) { cb(Array.isArray(list) ? list : [], true); },
+      error: function () { cb([], false); }
     });
   }
 
   /** mDNS/DNS-SD discovery of NAS devices themselves (model, SMB/DSM services) */
   function discoverDevices(cb, refresh) {
     var url = discoveryUrl('/devices', refresh);
-    if (!url) { cb([]); return; }
+    if (!url) { cb([], false); return; }
 
     $.ajax({
       url: url,
       dataType: 'json',
       timeout: 15000,
-      success: function (list) { cb(Array.isArray(list) ? list : []); },
-      error: function () { cb([]); }
+      success: function (list) { cb(Array.isArray(list) ? list : [], true); },
+      error: function () { cb([], false); }
+    });
+  }
+
+  /** Health check of the local proxy: cb('ok' | 'fail' | 'unset') */
+  function checkProxy(cb) {
+    var origin = proxyOrigin();
+    if (!origin) { cb('unset'); return; }
+    $.ajax({
+      url: origin + '/health',
+      dataType: 'text',
+      timeout: 5000,
+      success: function () { cb('ok'); },
+      error: function () { cb('fail'); }
     });
   }
 
@@ -368,7 +381,19 @@
     var infoDevices = []; // mDNS devices without a DLNA server
     var mode = 'servers'; // 'servers' | 'browse'
     var discovering = false;
+    var scanning = false;
+    var proxyStatus = 'unknown'; // 'unknown' | 'ok' | 'fail' | 'unset'
+    var proxyWarned = false;
     var self = this;
+
+    function proxyStatusText() {
+      var origin = proxyOrigin();
+      if (!origin) return 'direct (no proxy)';
+      var short = origin.replace(/^https?:\/\//, '');
+      if (proxyStatus === 'ok') return short + ' \u2713';
+      if (proxyStatus === 'fail') return short + ' \u2717 UNREACHABLE';
+      return short + ' …';
+    }
 
     this.create = function () {
       this.activity.loader(true);
@@ -414,14 +439,43 @@
 
       drawServerCards.call(this);
 
-      // 3. discovery through the local proxy (async, both run in parallel):
-      //    SSDP finds DLNA servers, mDNS finds NAS devices themselves
+      // proxy health check → visible status chip + one-time warning
+      checkProxy(function (status) {
+        proxyStatus = status;
+        if (status === 'fail' && !proxyWarned) {
+          proxyWarned = true;
+          Lampa.Noty.show(translate('nas_media_proxy_unreachable'), { time: 10000 });
+        }
+        if (mode === 'servers') drawServerCards.call(_this);
+      });
+
+      // discovery through the local proxy (async, both run in parallel):
+      // SSDP finds DLNA servers, mDNS finds NAS devices themselves
       if (proxyOrigin()) {
         discovering = true;
-        drawServerCards.call(this); // shows "searching" row if list is empty
+        scanning = true;
+        drawServerCards.call(this); // shows the scanning row
 
-        discoverServers(function (found) {
-          discovering = false;
+        var pending = 2;
+        var okCount = 0;
+        var finish = function (ok) {
+          if (ok) okCount++;
+          if (--pending === 0) {
+            discovering = false;
+            scanning = false;
+            if (mode === 'servers') drawServerCards.call(_this);
+            if (refresh) {
+              if (okCount === 0) {
+                Lampa.Noty.show(translate('nas_media_scan_fail'), { time: 10000 });
+              } else {
+                Lampa.Noty.show(translate('nas_media_scan_done') + ' — DLNA: ' + servers.length +
+                  ', ' + translate('nas_media_devices') + ': ' + infoDevices.length, { time: 6000 });
+              }
+            }
+          }
+        };
+
+        discoverServers(function (found, ok) {
           found.forEach(function (d) {
             var existing = servers.find(function (s) { return s.address === d.address; });
             if (existing) {
@@ -438,13 +492,15 @@
               });
             }
           });
-          if (mode === 'servers') drawServerCards.call(_this);
+          finish(ok);
         }, refresh);
 
-        discoverDevices(function (devices) {
+        discoverDevices(function (devices, ok) {
           mergeDevices(devices);
-          if (mode === 'servers') drawServerCards.call(_this);
+          finish(ok);
         }, refresh);
+      } else if (refresh) {
+        Lampa.Noty.show(translate('nas_media_no_proxy_hint'), { time: 8000 });
       }
     };
 
@@ -469,14 +525,26 @@
       scroll.clear();
       scroll.reset();
 
-      if (!servers.length) {
-        if (discovering) {
-          drawLoading(translate('nas_media_search_device'));
-        } else {
+      if (mode === 'servers') {
+        // scan action as a list row — reliably clickable (head chips are not always focusable)
+        var scanRow = $('<div class="nas-media-scan-row selector"></div>');
+        scanRow.text('\u21BB ' + translate('nas_media_scan'));
+        scanRow.on('hover:enter', function () { self.drawServers(true); });
+        scanRow.on('hover:focus', function () { scroll.update(scanRow); });
+        scroll.append(scanRow);
+
+        if (scanning) {
+          scroll.append($('<div class="nas-media-scanning"></div>').text(translate('nas_media_scanning')));
+        }
+      }
+
+      if (!servers.length && !infoDevices.length) {
+        if (!discovering && !scanning) {
           var empty = new Lampa.Empty({ descr: translate('nas_media_no_servers') });
           scroll.append(empty.render(true));
         }
         drawHead();
+        if (self.activity) self.activity.toggle();
         return;
       }
 
@@ -654,6 +722,12 @@
         scanBtn.text('\u21BB ' + translate('nas_media_scan'));
         scanBtn.on('hover:enter', function () { self.drawServers(true); });
         nav.push(scanBtn);
+
+        // proxy connectivity status — self-diagnostics
+        var statusChip = $('<div class="nas-media-head__status"></div>');
+        if (proxyStatus === 'fail') statusChip.addClass('nas-media-head__status--fail');
+        statusChip.text(proxyStatusText());
+        nav.push(statusChip);
       }
 
       nav.forEach(function (el, i) {
@@ -968,6 +1042,33 @@
         ru: 'На этом устройстве не обнаружен DLNA-медиасервер',
         uk: 'На цьому пристрої не виявлено DLNA-медіасервер',
         zh: '在此设备上未检测到 DLNA 媒体服务器'
+      },
+      nas_media_scanning: {
+        en: 'Scanning network…', ru: 'Сканирование сети…', uk: 'Сканування мережі…', zh: '正在扫描网络…'
+      },
+      nas_media_scan_done: {
+        en: 'Scan complete', ru: 'Сканирование завершено', uk: 'Сканування завершено', zh: '扫描完成'
+      },
+      nas_media_scan_fail: {
+        en: 'Scan failed — local proxy unreachable. Is it running (127.0.0.1:9118)? Also check the browser local-network permission for this site.',
+        ru: 'Сканирование не удалось — локальный прокси недоступен. Запущен ли он (127.0.0.1:9118)? Проверьте разрешение браузера на доступ к локальной сети для этого сайта.',
+        uk: 'Сканування не вдалося — локальний проксі недоступний. Чи запущено його (127.0.0.1:9118)? Перевірте дозвіл браузера на доступ до локальної мережі для цього сайту.',
+        zh: '扫描失败 — 本地代理不可达。代理是否正在运行 (127.0.0.1:9118)？请检查浏览器对本网站的本地网络权限。'
+      },
+      nas_media_proxy_unreachable: {
+        en: 'Local proxy unreachable (127.0.0.1:9118). Start it (start_proxy.bat) and allow local network access for this site in the browser settings.',
+        ru: 'Локальный прокси недоступен (127.0.0.1:9118). Запустите его (start_proxy.bat) и разрешите этому сайту доступ к локальной сети в настройках браузера.',
+        uk: 'Локальний проксі недоступний (127.0.0.1:9118). Запустіть його (start_proxy.bat) і дозвольте цьому сайту доступ до локальної мережі в налаштуваннях браузера.',
+        zh: '本地代理不可达 (127.0.0.1:9118)。请启动它 (start_proxy.bat) 并在浏览器设置中允许本网站访问本地网络。'
+      },
+      nas_media_no_proxy_hint: {
+        en: 'Discovery needs the local proxy — set the proxy address in the plugin settings',
+        ru: 'Для поиска нужен локальный прокси — укажите адрес прокси в настройках плагина',
+        uk: 'Для пошуку потрібен локальний проксі — вкажіть адресу проксі в налаштуваннях плагіна',
+        zh: '发现功能需要本地代理 — 请在插件设置中填写代理地址'
+      },
+      nas_media_devices: {
+        en: 'devices', ru: 'устройства', uk: 'пристрої', zh: '设备'
       }
     });
 
@@ -1038,6 +1139,11 @@
       '.nas-media-head__split{padding:0;margin:0;overflow:inherit}' +
       '.nas-media-head__split::before{content:"";display:block;width:.3em;height:.3em;border-right:.2em solid #fff;border-bottom:.2em solid #fff;transform:rotate(-45deg);opacity:.5;margin-top:.15em}' +
       '.nas-media-head__scan{background-color:#2f4f2f;font-weight:600}' +
+      '.nas-media-head__status{background-color:#333;font-size:1em;opacity:.85}' +
+      '.nas-media-head__status--fail{background-color:#5f2f2f;opacity:1}' +
+      '.nas-media-scan-row{padding:1.2em 1.5em;font-size:1.3em;font-weight:600;color:#9fd67f}' +
+      '.nas-media-scan-row.focus,.nas-media-scan-row.hover{background-color:#2f4f2f;border-radius:.5em}' +
+      '.nas-media-scanning{padding:1em 1.5em;font-size:1.2em;opacity:.7}' +
       '.nas-media-device--info{opacity:.55}' +
       '.nas-media-device--info .nas-media-device__body{background-color:#333}' +
       '.nas-media-device{float:left;width:33.3%;padding:1.5em;line-height:1.4}' +
