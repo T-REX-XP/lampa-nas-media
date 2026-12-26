@@ -10,7 +10,8 @@ Merged [Lampa](https://lampa.mx) plugin for browsing and playing media from a DL
 
 ## Features
 
-- **Automatic discovery, zero configuration** — SSDP multicast on every interface + subnet sweep (unicast M-SEARCH to all hosts of local /24 subnets) finds DLNA servers; mDNS/DNS-SD finds NAS devices themselves (name, ip, SMB/DSM services) even when the DLNA package is off; manual Scan button (bypasses the proxy cache); native Samsung allshare on Tizen
+- **Automatic discovery, zero configuration** — SSDP multicast on every interface + subnet sweep (unicast M-SEARCH to all hosts of local /24 subnets) finds DLNA servers; mDNS/DNS-SD finds NAS devices themselves (name, ip, SMB/DSM services) even when the DLNA package is off; manual Scan button (bypasses the proxy cache); native Samsung allshare on Tizen. *Discovery needs the optional local proxy (UDP); in pure direct mode enter the NAS address once manually.*
+- **Synology File Station API source** — additional server card when DSM username+password are set: login via `SYNO.API.Auth` (SID session, auto re-login on expiry), browse shared folders via `SYNO.FileStation.List`, stream files via `SYNO.FileStation.Download` (file content is the HTTP response). Used as a fallback for the full-card title search when DLNA yields nothing.
 - **Folder browsing** — UPnP `ContentDirectory#Browse` over SOAP, breadcrumb header, folders first then files
 - **Video & audio playback** — via `Lampa.Player`, Range requests forwarded through the proxy for seeking
 - **Photo viewer** — fullscreen overlay, Back/Esc closes it
@@ -34,8 +35,11 @@ Merged [Lampa](https://lampa.mx) plugin for browsing and playing media from a DL
 | Key | Default | Description |
 |---|---|---|
 | `nas_media_server` | `192.168.1.130:50001` | DLNA server host:port |
-| `nas_media_proxy` | `127.0.0.1:9118/proxy` | Proxy base URL; empty = direct connection |
+| `nas_media_proxy` | *(empty = direct DLNA)* | Optional local proxy for desktop browsers, e.g. `127.0.0.1:9118/proxy` |
 | `nas_media_folder` | *(empty = root)* | Folder path for the full-card search, `/`-separated from the DLNA root |
+| `nas_syno_address` | `http://192.168.1.130:5000` | Synology DSM address (File Station API) |
+| `nas_syno_user` / `nas_syno_pass` | *(empty = disabled)* | DSM credentials — enables the Syno API source (stored locally in Lampa) |
+| `nas_syno_root` | `/` | File Station path to browse first |
 
 ## Local proxy (`proxy/nas_proxy.js`)
 

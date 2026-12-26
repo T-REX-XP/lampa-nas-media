@@ -20,12 +20,16 @@
  *   nas_media_proxy   optional local proxy       (default EMPTY = direct DLNA;
  *                       only needed for desktop browsers, e.g. 127.0.0.1:9118/proxy)
  *   nas_media_folder  folder path for card search (default "" = DLNA root)
+ *   nas_syno_address  Synology DSM address       (default http://192.168.1.130:5000)
+ *   nas_syno_user     DSM username               (File Station API source)
+ *   nas_syno_pass     DSM password               (stored locally in Lampa)
+ *   nas_syno_root     File Station root path     (default "/")
  */
 (function () {
   'use strict';
 
   var PLUGIN_ID = 'nas_media';
-  var VERSION = '1.3.0';
+  var VERSION = '1.4.0';
 
   /* ================= configuration helpers ================= */
 
@@ -289,6 +293,140 @@
     return labels;
   }
 
+  /* ================= Synology File Station API (DSM) ================= */
+
+  var synoSid = null;
+  var synoSidTime = 0;
+
+  function synoConfig() {
+    var address = storeGet('nas_syno_address', 'http://192.168.1.130:5000').replace(/\/+$/, '');
+    var user = storeGet('nas_syno_user', '');
+    var pass = storeGet('nas_syno_pass', '');
+    var root = storeGet('nas_syno_root', '/') || '/';
+    return {
+      address: address, user: user, pass: pass, root: root,
+      enabled: !!(address && user && pass)
+    };
+  }
+
+  function synoEnabled() { return synoConfig().enabled; }
+
+  /** Login to DSM, get a session SID. cb(errCode|null, sid) */
+  function synoLogin(cb) {
+    var cfg = synoConfig();
+    if (!cfg.enabled) { cb('not configured'); return; }
+    var url = cfg.address + '/webapi/entry.cgi?api=SYNO.API.Auth&version=3&method=login' +
+      '&account=' + encodeURIComponent(cfg.user) +
+      '&passwd=' + encodeURIComponent(cfg.pass) +
+      '&session=FileStation&format=sid';
+    $.ajax({
+      url: url, dataType: 'json', timeout: 15000,
+      success: function (res) {
+        if (res && res.success && res.data && res.data.sid) {
+          synoSid = res.data.sid;
+          synoSidTime = Date.now();
+          cb(null, synoSid);
+        } else {
+          cb((res && res.error && res.error.code) || 'login failed');
+        }
+      },
+      error: function () { cb('network'); }
+    });
+  }
+
+  /** Get a valid SID (cached ~15 min), re-login when needed */
+  function synoEnsureSid(cb) {
+    if (synoSid && (Date.now() - synoSidTime) < 15 * 60 * 1000) { cb(null, synoSid); return; }
+    synoLogin(cb);
+  }
+
+  /** Generic authenticated SYNO API call; retries once on SID expiry (error 119) */
+  function synoCall(api, version, method, params, cb, retried) {
+    synoEnsureSid(function (err, sid) {
+      if (err) { cb(err); return; }
+      var cfg = synoConfig();
+      var qs = 'api=' + api + '&version=' + version + '&method=' + method + '&_sid=' + encodeURIComponent(sid);
+      for (var k in params) {
+        if (params.hasOwnProperty(k)) qs += '&' + k + '=' + encodeURIComponent(params[k]);
+      }
+      $.ajax({
+        url: cfg.address + '/webapi/entry.cgi?' + qs,
+        dataType: 'json',
+        timeout: 20000,
+        success: function (res) {
+          if (res && res.success) { cb(null, res.data); return; }
+          var code = (res && res.error && res.error.code) || 'api error';
+          if (code === 119 && !retried) {
+            synoSid = null; // SID expired → re-login and retry once
+            synoCall(api, version, method, params, cb, true);
+            return;
+          }
+          cb(code);
+        },
+        error: function () { cb('network'); }
+      });
+    });
+  }
+
+  var SYNO_VIDEO_EXT = ['mkv', 'mp4', 'avi', 'ts', 'm2ts', 'mov', 'wmv', 'flv', 'mpg', 'mpeg', 'webm', 'm4v', '3gp'];
+  var SYNO_AUDIO_EXT = ['mp3', 'flac', 'aac', 'ogg', 'wav', 'm4a', 'wma', 'opus'];
+  var SYNO_PHOTO_EXT = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'];
+
+  function synoExt(name) {
+    var m = String(name).match(/\.([a-z0-9]+)$/i);
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  /** Normalize a File Station entry to the plugin's item model */
+  function synoNormalize(f) {
+    var ext = synoExt(f.name);
+    var kind = 'other';
+    if (f.isdir) kind = 'folder';
+    else if (SYNO_VIDEO_EXT.indexOf(ext) >= 0) kind = 'video';
+    else if (SYNO_AUDIO_EXT.indexOf(ext) >= 0) kind = 'audio';
+    else if (SYNO_PHOTO_EXT.indexOf(ext) >= 0) kind = 'photo';
+    return {
+      kind: kind,
+      id: f.path, // File Station path doubles as the folder id
+      title: f.name,
+      path: f.path,
+      url: '',
+      size: (f.additional && f.additional.size) || 0,
+      resolution: '',
+      duration: '',
+      syno: true,
+      raw: f
+    };
+  }
+
+  /** List a folder via File Station. cb(errCode|null, normalizedItems) */
+  function synoList(path, cb) {
+    synoCall('SYNO.FileStation.List', 2, 'list', {
+      folder_path: path,
+      additional: '["size","type","time"]'
+    }, function (err, data) {
+      if (err) { cb(err); return; }
+      var files = (data && data.files) || [];
+      cb(null, files.map(synoNormalize));
+    });
+  }
+
+  /** Direct streaming URL for a file (file content is the HTTP response) */
+  function synoFileUrl(path, cb) {
+    synoEnsureSid(function (err, sid) {
+      if (err) { cb(err); return; }
+      var cfg = synoConfig();
+      cb(null, cfg.address + '/webapi/entry.cgi?api=SYNO.FileStation.Download&version=2&method=download' +
+        '&path=' + encodeURIComponent(path) + '&_sid=' + encodeURIComponent(sid));
+    });
+  }
+
+  /** Resolve the playable URL for any item (DLNA via proxy/direct, Syno via SID) */
+  function resolvePlayUrl(element, cb) {
+    if (element.syno) { synoFileUrl(element.path, cb); return; }
+    cb(null, proxied(element.url));
+  }
+
   /* ================= fuzzy title matching (from Synology NAS plugin) ================= */
 
   function levenshtein(a, b) {
@@ -441,9 +579,18 @@
         }
       }
 
-      drawServerCards.call(this);
+      // 2b. Synology File Station API source (DSM login+password in settings)
+      var scfg = synoConfig();
+      if (scfg.enabled) {
+        servers.push({
+          name: scfg.address.replace(/^https?:\/\//, '') + ' (Syno API)',
+          address: scfg.address.replace(/^https?:\/\//, ''),
+          syno: true,
+          source: 'syno'
+        });
+      }
 
-      // proxy health check → visible status chip + one-time warning
+      drawServerCards.call(this);
       checkProxy(function (status) {
         proxyStatus = status;
         if (status === 'fail' && !proxyWarned) {
@@ -562,7 +709,11 @@
         item.on('hover:enter', function () {
           tree = {
             server: server,
-            stack: [{ id: '0', title: '/', raw: server.native ? server.native.rootFolder : null }]
+            stack: [{
+              id: server.syno ? synoConfig().root : '0',
+              title: '/',
+              raw: server.native ? server.native.rootFolder : null
+            }]
           };
           mode = 'browse';
           displayFolder();
@@ -595,7 +746,17 @@
       var current = tree.stack[tree.stack.length - 1];
       drawLoading(translate('loading'));
 
-      if (tree.server.native) {
+      if (tree.server.syno) {
+        // Synology File Station API
+        synoList(current.id, function (err, items) {
+          if (err) {
+            Lampa.Noty.show(translate('nas_media_syno_error') + ': ' + err, { time: 8000 });
+            back();
+            return;
+          }
+          drawFolder(items);
+        });
+      } else if (tree.server.native) {
         // native Tizen allshare browse
         try {
           tree.server.native.browse(current.raw, 0, 100, function (elems) {
@@ -669,11 +830,21 @@
     }
 
     function openFile(element) {
+      resolvePlayUrl(element, function (err, url) {
+        if (err || !url) {
+          Lampa.Noty.show(translate('nas_media_syno_error') + ': ' + (err || 'no url'), { time: 8000 });
+          return;
+        }
+        playOrShow(element, url);
+      });
+    }
+
+    function playOrShow(element, url) {
       if (element.kind === 'photo') {
         // fullscreen photo viewer (back/esc closes it)
         if (photo) return;
         photo = document.createElement('img');
-        photo.src = proxied(element.url);
+        photo.src = url;
         photo.style.width = '100%';
         photo.style.height = '100%';
         photo.style.objectFit = 'contain';
@@ -689,7 +860,7 @@
       if (element.kind === 'video' || element.kind === 'audio') {
         var video = {
           title: element.title,
-          url: proxied(element.url)
+          url: url
         };
         Lampa.Player.play(video);
         Lampa.Player.playlist([video]);
@@ -712,7 +883,7 @@
         nav.push(deviceItem);
 
         tree.stack.forEach(function (folder) {
-          if (folder.id === '0') return;
+          if (folder.id === '0' || folder.title === '/') return;
           nav.push($('<div class="nas-media-head__folder"></div>').text(folder.title));
         });
       } else {
@@ -845,7 +1016,31 @@
       var queries = [object.search, object.search_one, object.search_two].filter(Boolean);
       var conf = serverAddress();
 
+      /** Fallback: fuzzy-search the Synology File Station root folder */
+      function trySynoFallback() {
+        if (!synoEnabled()) {
+          showEmpty(translate('nas_media_no_results'));
+          return;
+        }
+        synoList(synoConfig().root, function (err, items) {
+          component.activity.loader(false);
+          if (err) {
+            Lampa.Noty.show(translate('nas_media_syno_error') + ': ' + err, { time: 8000 });
+            showEmpty(translate('nas_media_no_results'));
+            return;
+          }
+          var svideos = items.filter(function (a) { return a.kind === 'video'; });
+          var sbest = findSimilarTitles(queries, svideos);
+          if (!sbest.length) {
+            showEmpty(translate('nas_media_no_results'));
+            return;
+          }
+          renderResults(component, sbest, movie);
+        });
+      }
+
       if (!conf) {
+        if (synoEnabled()) { trySynoFallback(); return; }
         component.activity.loader(false);
         showEmpty(translate('nas_media_no_server'));
         return;
@@ -857,6 +1052,7 @@
       walkToFolder(control, folderPath, function (folderId) {
         if (folderId === null) {
           component.activity.loader(false);
+          if (synoEnabled()) { trySynoFallback(); return; }
           showEmpty(translate('nas_media_folder_not_found') + ' "' + folderPath + '"');
           return;
         }
@@ -865,12 +1061,13 @@
           var videos = items.filter(function (a) { return a.kind === 'video'; });
           var best = findSimilarTitles(queries, videos);
           if (!best.length) {
-            showEmpty(translate('nas_media_no_results'));
+            trySynoFallback();
             return;
           }
           renderResults(component, best, movie);
         }, function () {
           component.activity.loader(false);
+          if (synoEnabled()) { trySynoFallback(); return; }
           notifyConnectFail();
           showEmpty(translate('nas_media_connect_fail'));
         });
@@ -927,19 +1124,25 @@
         item.on('hover:enter', function () {
           if (movie.id) Lampa.Favorite.add('history', movie, 100);
 
-          var first = {
-            url: proxied(element.url),
-            title: (movie.title ? movie.title + ' / ' : '') + element.title,
-            timeline: view
-          };
-          Lampa.Player.play(first);
-          Lampa.Player.playlist([first]);
+          resolvePlayUrl(element, function (err, url) {
+            if (err || !url) {
+              Lampa.Noty.show(translate('nas_media_connect_fail'), { time: 6000 });
+              return;
+            }
+            var first = {
+              url: url,
+              title: (movie.title ? movie.title + ' / ' : '') + element.title,
+              timeline: view
+            };
+            Lampa.Player.play(first);
+            Lampa.Player.playlist([first]);
 
-          if (viewed.indexOf(hashFile) === -1) {
-            viewed.push(hashFile);
-            Lampa.Storage.set('nas_media_viewed', viewed);
-            item.append('<div class="torrent-item__viewed">' + Lampa.Template.get('icon_star', {}, true) + '</div>');
-          }
+            if (viewed.indexOf(hashFile) === -1) {
+              viewed.push(hashFile);
+              Lampa.Storage.set('nas_media_viewed', viewed);
+              item.append('<div class="torrent-item__viewed">' + Lampa.Template.get('icon_star', {}, true) + '</div>');
+            }
+          });
         });
         item.on('hover:focus', function (e) { scroll.update($(e.target), true); });
 
@@ -1073,6 +1276,9 @@
       },
       nas_media_devices: {
         en: 'devices', ru: 'устройства', uk: 'пристрої', zh: '设备'
+      },
+      nas_media_syno_error: {
+        en: 'Synology API error', ru: 'Ошибка API Synology', uk: 'Помилка API Synology', zh: 'Synology API 错误'
       }
     });
 
@@ -1195,6 +1401,26 @@
           component: PLUGIN_ID + '_config',
           param: { name: 'nas_media_folder', type: 'input', placeholder: '', values: '', default: '' },
           field: { name: 'Folder for card search', description: 'Path from the DLNA root, separated by / — for example, Video. Empty = root.' }
+        });
+        Lampa.SettingsApi.addParam({
+          component: PLUGIN_ID + '_config',
+          param: { name: 'nas_syno_address', type: 'input', placeholder: '', values: '', default: 'http://192.168.1.130:5000' },
+          field: { name: 'Synology DSM address (File Station API)', description: 'e.g. http://192.168.1.130:5000 — active when username+password are set' }
+        });
+        Lampa.SettingsApi.addParam({
+          component: PLUGIN_ID + '_config',
+          param: { name: 'nas_syno_user', type: 'input', placeholder: '', values: '', default: '' },
+          field: { name: 'Synology username', description: 'DSM account for the File Station API (stored locally in Lampa)' }
+        });
+        Lampa.SettingsApi.addParam({
+          component: PLUGIN_ID + '_config',
+          param: { name: 'nas_syno_pass', type: 'input', placeholder: '', values: '', default: '' },
+          field: { name: 'Synology password', description: 'DSM password (stored locally in Lampa storage)' }
+        });
+        Lampa.SettingsApi.addParam({
+          component: PLUGIN_ID + '_config',
+          param: { name: 'nas_syno_root', type: 'input', placeholder: '', values: '', default: '/' },
+          field: { name: 'Synology root folder', description: 'File Station path to browse first, e.g. / or /video' }
         });
       }
 
