@@ -29,7 +29,7 @@
   'use strict';
 
   var PLUGIN_ID = 'nas_media';
-  var VERSION = '1.4.0';
+  var VERSION = '1.4.1';
 
   /* ================= configuration helpers ================= */
 
@@ -427,6 +427,13 @@
     cb(null, proxied(element.url));
   }
 
+  /** Syno error text with an actionable hint for network-level failures */
+  function synoErrorText(err) {
+    var base = translate('nas_media_syno_error') + ': ' + err;
+    if (err === 'network') base += ' — ' + translate('nas_media_network_hint');
+    return base;
+  }
+
   /* ================= fuzzy title matching (from Synology NAS plugin) ================= */
 
   function levenshtein(a, b) {
@@ -750,7 +757,7 @@
         // Synology File Station API
         synoList(current.id, function (err, items) {
           if (err) {
-            Lampa.Noty.show(translate('nas_media_syno_error') + ': ' + err, { time: 8000 });
+            Lampa.Noty.show(synoErrorText(err), { time: 10000 });
             back();
             return;
           }
@@ -832,7 +839,7 @@
     function openFile(element) {
       resolvePlayUrl(element, function (err, url) {
         if (err || !url) {
-          Lampa.Noty.show(translate('nas_media_syno_error') + ': ' + (err || 'no url'), { time: 8000 });
+          Lampa.Noty.show(synoErrorText(err || 'no url'), { time: 10000 });
           return;
         }
         playOrShow(element, url);
@@ -1025,7 +1032,7 @@
         synoList(synoConfig().root, function (err, items) {
           component.activity.loader(false);
           if (err) {
-            Lampa.Noty.show(translate('nas_media_syno_error') + ': ' + err, { time: 8000 });
+            Lampa.Noty.show(synoErrorText(err), { time: 10000 });
             showEmpty(translate('nas_media_no_results'));
             return;
           }
@@ -1279,6 +1286,12 @@
       },
       nas_media_syno_error: {
         en: 'Synology API error', ru: 'Ошибка API Synology', uk: 'Помилка API Synology', zh: 'Synology API 错误'
+      },
+      nas_media_network_hint: {
+        en: 'use http://NAS:5000 (not https :5001 with a self-signed certificate); PC browsers also block direct NAS calls (CORS/local-network permission), TV WebViews usually allow them',
+        ru: 'используйте http://NAS:5000 (а не https :5001 с самоподписанным сертификатом); ПК-браузеры также блокируют прямые запросы к NAS (CORS/разрешение на локальную сеть), на TV WebView обычно разрешены',
+        uk: 'використовуйте http://NAS:5000 (а не https :5001 з самопідписаним сертифікатом); ПК-браузери також блокують прямі запити до NAS (CORS/дозвіл на локальну мережу), на TV WebView зазвичай дозволені',
+        zh: '请使用 http://NAS:5000（不要使用带自签名证书的 https :5001）；PC 浏览器还会阻止直接访问 NAS（CORS/本地网络权限），TV WebView 通常允许'
       }
     });
 
