@@ -1,6 +1,10 @@
 /**
- * NAS Media — Lampa plugin (v2.1.0)
+ * NAS Media — Lampa plugin (v2.1.1)
  * ==================================
+ * v2.1.1 hotfix: removed a start()→drawServers()→activity.toggle()→start()
+ * infinite recursion in BrowserComponent.start (Lampa's ActivitySlide.toggle()
+ * re-enters start() when is_started). Server-list refresh after discovery
+ * now uses Lampa's native activity.refresh() instead.
  * DLNA/UPnP browser + Synology File Station API source. NO proxy, NO helper
  * service — the plugin talks directly to the NAS. Target: TV/box WebViews
  * (Android TV, Tizen, webOS) where direct connections are allowed.
@@ -38,7 +42,7 @@
   'use strict';
 
   var PLUGIN_ID = 'nas_media';
-  var VERSION = '2.1.0';
+  var VERSION = '2.1.1';
 
   /* ================= configuration helpers ================= */
 
@@ -665,6 +669,9 @@
 
   var BG_IMAGE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAZCAYAAABD2GxlAAAACXBIWXMAAAsTAAALEwEAmpwYAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAHASURBVHgBlZaLrsMgDENXxAf3/9XHFdXNZLm2YZHQymPk4CS0277v9+ffrut62nEcn/M8nzb69cxj6le1+75f/RqrZ9fatm3F9wwMR7yhawilNke4Gis/7j9srQbdaVFBnkcQ1WrfgmIIBcTrvgqqsCiTzvpOQbUnAykVW4VVqZXyyDllYFSKx9QaVrO7nGJIB63g+FAq/xhcHWBYdwCsmAtvFZUKE0MlVZWCT4idOlyhTp3K35R/6Nzlq0uBnsKWlEzgSh1VGJxv6rmpXMO7EK+XWUPnDFRWqitQFeY2UyZVryuWlI8ulLgGf19FooAUwC9gCWLcwzWPb7Wa60qdlZxjx6ooUuUqVQsK+y1VoAJyBeJAVsLJeYmg/RIXdG2kPhwYPBUQQyYF0XC8lwP3MTCrYAXB88556peCbUUZV7WccwkUQfCZC4PXdA5hKhSVgythZqjZM0J39w5m8BRadKAcrsIpNZsLIYdOqcZ9hExhZ1MH+QL+ciFzXzmYhZr/M6yUUwp2dp5U4naZDwAF5JRSefdScJZ3SkU0nl8xpaAy+7ml1EqvMXSs1HRrZ9bc3eZUSXmGa/mdyjbmqyX7A9RaYQa9IRJ0AAAAAElFTkSuQmCC';
 
+  /** ActivitySlide of the browser component, captured when Find NAS is opened (for native refresh) */
+  var browserSlide = null;
+
   /* ================= browser component (menu -> NAS Media) ================= */
 
   function BrowserComponent(object) {
@@ -737,6 +744,7 @@
       scanCard.find('.nas-media-device__name').text(translate('nas_media_find'));
       scanCard.find('.nas-media-device__ip').text(translate('nas_media_find_desc'));
       scanCard.on('hover:enter', function () {
+        browserSlide = self.activity; // remembered for native refresh after discovery apply
         Lampa.Activity.push({
           url: '',
           title: translate('nas_media_find'),
@@ -963,7 +971,10 @@
 
     this.start = function () {
       if (Lampa.Activity.active() && Lampa.Activity.active().activity !== this.activity) return;
-      if (mode === 'servers') this.drawServers(); // refresh after settings changed (e.g. discovery)
+      // NOTE: never call drawServers() here — Lampa's ActivitySlide.toggle()
+      // re-enters start() when is_started, so start→drawServers→toggle→start
+      // would recurse infinitely (v2.1.0 bug, fixed in v2.1.1). Server-list
+      // refresh after discovery uses activity.refresh() instead (see applyAndBack).
       this.background();
       var _this = this;
       Lampa.Controller.add('content', {
@@ -1392,6 +1403,10 @@
         return;
       }
       Lampa.Noty.show(translate('nas_media_applied') + ': ' + applied.join('; '), { time: 6000 });
+      // Refresh the underlying server list via Lampa's native mechanism:
+      // activity.refresh() -> on resume Activity.replace() -> fresh create()
+      // reads the new settings. (Never redraw from within start() — see NOTE there.)
+      if (browserSlide && browserSlide.refresh) browserSlide.refresh();
       Lampa.Activity.backward();
     }
 
