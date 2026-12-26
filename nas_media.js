@@ -1,35 +1,39 @@
 /**
- * NAS Media — merged Lampa plugin
- * ===============================
- * Merges three plugins into one:
- *   1. DLNA (cub.red)        — DLNA server discovery + device list UI
- *                               (browser: SSDP via local proxy; Tizen: native allshare)
- *   2. SynoDLNA (and7ey)     — UPnP ContentDirectory SOAP browsing, folder tree,
- *                               video/audio playback, fullscreen photo viewer,
- *                               file info (resolution / duration / size), CORS proxy
- *   3. Synology NAS (and7ey)— "NAS" button on the full movie card, fuzzy title
- *                               matching (Levenshtein + title cleaning + transliteration)
- *                               against video files in a configured NAS folder
+ * NAS Media — Lampa plugin (v2.0.0)
+ * ==================================
+ * DLNA/UPnP browser + Synology File Station API source. NO proxy, NO helper
+ * service — the plugin talks directly to the NAS. Target: TV/box WebViews
+ * (Android TV, Tizen, webOS) where direct connections are allowed.
  *
- * Works in a browser (e.g. http://siaivo.tv) through the local proxy
- * (proxy/nas_proxy.js, default http://127.0.0.1:9118) which adds the CORS /
- * Private-Network-Access headers the NAS does not send itself.
+ * Sources:
+ *   1. DLNA/UPnP  — SOAP ContentDirectory#Browse straight to the NAS
+ *                   (default 192.168.1.130:50001), DIDL-Lite parsing,
+ *                   video/audio playback, fullscreen photo viewer.
+ *                   On Tizen, native allshare devices are also listed.
+ *   2. Syno API   — Synology File Station: SYNO.API.Auth login (SID session,
+ *                   auto re-login), SYNO.FileStation.List browsing,
+ *                   SYNO.FileStation.Download streaming URLs.
+ *                   Enabled when DSM username+password are set.
+ *   Full-card "NAS" button: fuzzy title search (Levenshtein + release-tag
+ *   cleaning + Cyrillic transliteration) — DLNA first, Syno root as fallback.
+ *
+ * Note: automatic network discovery (SSDP/mDNS) is NOT included — browsers
+ * cannot send UDP, so discovery would require a helper service. Enter the
+ * NAS address once in settings (prefilled with defaults).
  *
  * Settings (Lampa -> Settings -> NAS Media):
- *   nas_media_server  DLNA server host:port      (default 192.168.1.130:50001)
- *   nas_media_proxy   optional local proxy       (default EMPTY = direct DLNA;
- *                       only needed for desktop browsers, e.g. 127.0.0.1:9118/proxy)
- *   nas_media_folder  folder path for card search (default "" = DLNA root)
- *   nas_syno_address  Synology DSM address       (default http://192.168.1.130:5000)
- *   nas_syno_user     DSM username               (File Station API source)
- *   nas_syno_pass     DSM password               (stored locally in Lampa)
- *   nas_syno_root     File Station root path     (default "/")
+ *   nas_media_server  DLNA server host:port   (default 192.168.1.130:50001)
+ *   nas_media_folder  folder for card search  (default "" = DLNA root)
+ *   nas_syno_address  Synology DSM address    (default http://192.168.1.130:5000)
+ *   nas_syno_user     DSM username            (enables the Syno API source)
+ *   nas_syno_pass     DSM password            (stored locally in Lampa)
+ *   nas_syno_root     File Station root path  (default "/")
  */
 (function () {
   'use strict';
 
   var PLUGIN_ID = 'nas_media';
-  var VERSION = '1.4.1';
+  var VERSION = '2.0.0';
 
   /* ================= configuration helpers ================= */
 
@@ -39,34 +43,7 @@
   }
 
   function serverAddress() {
-    // '' means: no manually configured server (discovery only)
     return storeGet('nas_media_server', '192.168.1.130:50001').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-  }
-
-  function proxyBase() {
-    // default: empty = DIRECT DLNA connection to the NAS (no helper service).
-    // A local proxy is only needed for desktop browsers (CORS); TV/box WebViews
-    // and Tizen allshare talk to the NAS directly.
-    var p = storeGet('nas_media_proxy', '');
-    if (!p) return '';
-    if (p.indexOf('http') === -1) p = 'http://' + p;
-    return p.replace(/\/+$/, '');
-  }
-
-  function proxyOrigin() {
-    var m = proxyBase().match(/^(https?:\/\/[^\/]+)/i);
-    return m ? m[1] : '';
-  }
-
-  /** Prefix an absolute NAS url with the proxy (URL-encoded target). */
-  function proxied(url) {
-    var p = proxyBase();
-    if (!p || !url) return url;
-    return p + '/' + encodeURIComponent(url);
-  }
-
-  function hostOf(address) {
-    return (address || '').split(':')[0];
   }
 
   function controlOf(address) {
@@ -78,13 +55,10 @@
   }
 
   function notifyConnectFail() {
-    var msg = proxyBase()
-      ? translate('nas_media_connect_fail_proxy')
-      : translate('nas_media_connect_fail');
-    Lampa.Noty.show(msg, { time: 6000 });
+    Lampa.Noty.show(translate('nas_media_connect_fail'), { time: 6000 });
   }
 
-  /* ================= UPnP / SOAP client ================= */
+  /* ================= UPnP / SOAP client (direct) ================= */
 
   function escapeXml(s) {
     return String(s).replace(/[<>&"']/g, function (c) {
@@ -92,11 +66,6 @@
     });
   }
 
-  /**
-   * Browse a ContentDirectory folder.
-   * @param controlUrl absolute control URL (http://host:port/ContentDirectory/control)
-   * @param objectId   folder id ("0" = root)
-   */
   function soapBrowse(controlUrl, objectId, onOk, onFail) {
     var body =
       '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">' +
@@ -113,7 +82,7 @@
       '</s:Envelope>';
 
     $.ajax({
-      url: proxied(controlUrl),
+      url: controlUrl, // direct connection to the NAS
       type: 'POST',
       data: body,
       dataType: 'text',
@@ -133,7 +102,6 @@
     });
   }
 
-  /** Parse a SOAP Browse response into normalized items. */
   function parseDIDL(soapText) {
     var parser = new DOMParser();
     var doc = parser.parseFromString(soapText, 'text/xml');
@@ -154,7 +122,6 @@
     return nodes.map(normalizeNode);
   }
 
-  /** Normalize a DIDL-Lite container/item node. */
   function normalizeNode(node) {
     var info = {};
     var i, j;
@@ -195,7 +162,7 @@
     };
   }
 
-  /** Normalize a native allshare (Tizen) browse element. */
+  /** Normalize a native allshare (Tizen) browse element */
   function normalizeNative(element) {
     var kind = 'other';
     if (element.itemType === 'FOLDER') kind = 'folder';
@@ -213,87 +180,7 @@
     };
   }
 
-  /* ================= discovery (via proxy: SSDP + mDNS) ================= */
-
-  /** Build a proxy discovery URL with host hint / sweep / refresh params */
-  function discoveryUrl(path, refresh) {
-    var origin = proxyOrigin();
-    if (!origin) return '';
-    var host = hostOf(serverAddress());
-    var params = [];
-    if (path === '/discover') params.push('sweep=1'); // subnet sweep: zero-config discovery
-    if (host) params.push('host=' + encodeURIComponent(host));
-    if (refresh) params.push('refresh=1');
-    return origin + path + (params.length ? '?' + params.join('&') : '');
-  }
-
-  /**
-   * SSDP discovery of DLNA MediaServers via the local proxy.
-   * The proxy multicasts on every interface and (sweep=1) unicasts M-SEARCH
-   * to every host of the local subnets — so discovery works with zero
-   * configuration even where multicast is filtered.
-   */
-  function discoverServers(cb, refresh) {
-    var url = discoveryUrl('/discover', refresh);
-    if (!url) { cb([], false); return; }
-
-    $.ajax({
-      url: url,
-      dataType: 'json',
-      timeout: 15000,
-      success: function (list) { cb(Array.isArray(list) ? list : [], true); },
-      error: function () { cb([], false); }
-    });
-  }
-
-  /** mDNS/DNS-SD discovery of NAS devices themselves (model, SMB/DSM services) */
-  function discoverDevices(cb, refresh) {
-    var url = discoveryUrl('/devices', refresh);
-    if (!url) { cb([], false); return; }
-
-    $.ajax({
-      url: url,
-      dataType: 'json',
-      timeout: 15000,
-      success: function (list) { cb(Array.isArray(list) ? list : [], true); },
-      error: function () { cb([], false); }
-    });
-  }
-
-  /** Health check of the local proxy: cb('ok' | 'fail' | 'unset') */
-  function checkProxy(cb) {
-    var origin = proxyOrigin();
-    if (!origin) { cb('unset'); return; }
-    $.ajax({
-      url: origin + '/health',
-      dataType: 'text',
-      timeout: 5000,
-      success: function () { cb('ok'); },
-      error: function () { cb('fail'); }
-    });
-  }
-
-  /** Short label for an mDNS service type ('' = not worth showing) */
-  function serviceLabel(type) {
-    var t = (type || '').toLowerCase();
-    if (t.indexOf('_smb') === 0) return 'SMB';
-    if (t.indexOf('_https') === 0) return 'HTTPS';
-    if (t.indexOf('_http') === 0) return 'HTTP';
-    if (t.indexOf('_ssh') === 0) return 'SSH';
-    if (t.indexOf('_ftp') === 0) return 'FTP';
-    return '';
-  }
-
-  function deviceServiceLabels(device) {
-    var labels = [];
-    ((device && device.services) || []).forEach(function (s) {
-      var l = serviceLabel(s.type);
-      if (l && labels.indexOf(l) === -1) labels.push(l);
-    });
-    return labels;
-  }
-
-  /* ================= Synology File Station API (DSM) ================= */
+  /* ================= Synology File Station API (direct) ================= */
 
   var synoSid = null;
   var synoSidTime = 0;
@@ -311,7 +198,6 @@
 
   function synoEnabled() { return synoConfig().enabled; }
 
-  /** Login to DSM, get a session SID. cb(errCode|null, sid) */
   function synoLogin(cb) {
     var cfg = synoConfig();
     if (!cfg.enabled) { cb('not configured'); return; }
@@ -334,13 +220,11 @@
     });
   }
 
-  /** Get a valid SID (cached ~15 min), re-login when needed */
   function synoEnsureSid(cb) {
     if (synoSid && (Date.now() - synoSidTime) < 15 * 60 * 1000) { cb(null, synoSid); return; }
     synoLogin(cb);
   }
 
-  /** Generic authenticated SYNO API call; retries once on SID expiry (error 119) */
   function synoCall(api, version, method, params, cb, retried) {
     synoEnsureSid(function (err, sid) {
       if (err) { cb(err); return; }
@@ -377,7 +261,6 @@
     return m ? m[1].toLowerCase() : '';
   }
 
-  /** Normalize a File Station entry to the plugin's item model */
   function synoNormalize(f) {
     var ext = synoExt(f.name);
     var kind = 'other';
@@ -387,7 +270,7 @@
     else if (SYNO_PHOTO_EXT.indexOf(ext) >= 0) kind = 'photo';
     return {
       kind: kind,
-      id: f.path, // File Station path doubles as the folder id
+      id: f.path,
       title: f.name,
       path: f.path,
       url: '',
@@ -399,7 +282,6 @@
     };
   }
 
-  /** List a folder via File Station. cb(errCode|null, normalizedItems) */
   function synoList(path, cb) {
     synoCall('SYNO.FileStation.List', 2, 'list', {
       folder_path: path,
@@ -411,7 +293,6 @@
     });
   }
 
-  /** Direct streaming URL for a file (file content is the HTTP response) */
   function synoFileUrl(path, cb) {
     synoEnsureSid(function (err, sid) {
       if (err) { cb(err); return; }
@@ -421,30 +302,25 @@
     });
   }
 
-  /** Resolve the playable URL for any item (DLNA via proxy/direct, Syno via SID) */
-  function resolvePlayUrl(element, cb) {
-    if (element.syno) { synoFileUrl(element.path, cb); return; }
-    cb(null, proxied(element.url));
-  }
-
-  /** Syno error text with an actionable hint for network-level failures */
   function synoErrorText(err) {
     var base = translate('nas_media_syno_error') + ': ' + err;
     if (err === 'network') base += ' — ' + translate('nas_media_network_hint');
     return base;
   }
 
-  /* ================= fuzzy title matching (from Synology NAS plugin) ================= */
+  /** Resolve the playable URL: Syno via SID, DLNA direct */
+  function resolvePlayUrl(element, cb) {
+    if (element.syno) { synoFileUrl(element.path, cb); return; }
+    cb(null, element.url);
+  }
+
+  /* ================= fuzzy title matching ================= */
 
   function levenshtein(a, b) {
     var matrix = [];
     var i, j;
-    for (i = 0; i <= a.length; i++) {
-      matrix[i] = [i];
-    }
-    for (j = 0; j <= b.length; j++) {
-      matrix[0][j] = j;
-    }
+    for (i = 0; i <= a.length; i++) matrix[i] = [i];
+    for (j = 0; j <= b.length; j++) matrix[0][j] = j;
     for (i = 1; i <= a.length; i++) {
       for (j = 1; j <= b.length; j++) {
         if (a[i - 1] === b[j - 1]) {
@@ -484,10 +360,6 @@
     }).join('');
   }
 
-  /**
-   * Rank video items against the search queries, return the top 10.
-   * @param queries array of search strings (title, original title, ...)
-   */
   function findSimilarTitles(queries, videoItems) {
     var cleaned = queries.map(function (q) { return cleanTitle(q); }).filter(Boolean);
     var translit = cleaned.map(transliterate);
@@ -496,7 +368,7 @@
       var title = cleanTitle(item.title);
       var best = Infinity;
       cleaned.forEach(function (q, idx) {
-        if (title.indexOf(q) > -1) best = 0; // substring match = perfect
+        if (title.indexOf(q) > -1) best = 0;
         best = Math.min(best, levenshtein(title, q));
         best = Math.min(best, levenshtein(title, translit[idx]));
       });
@@ -527,22 +399,8 @@
     var body = html.find('.nas-media-main__body');
     var scroll, tree = null, photo = null;
     var servers = [];
-    var infoDevices = []; // mDNS devices without a DLNA server
     var mode = 'servers'; // 'servers' | 'browse'
-    var discovering = false;
-    var scanning = false;
-    var proxyStatus = 'unknown'; // 'unknown' | 'ok' | 'fail' | 'unset'
-    var proxyWarned = false;
     var self = this;
-
-    function proxyStatusText() {
-      var origin = proxyOrigin();
-      if (!origin) return 'direct (no proxy)';
-      var short = origin.replace(/^https?:\/\//, '');
-      if (proxyStatus === 'ok') return short + ' \u2713';
-      if (proxyStatus === 'fail') return short + ' \u2717 UNREACHABLE';
-      return short + ' …';
-    }
 
     this.create = function () {
       this.activity.loader(true);
@@ -553,16 +411,13 @@
       this.activity.loader(false);
     };
 
-    /* ----- server list ----- */
+    /* ----- server list: configured DLNA + Syno API (+ Tizen native) ----- */
 
-    this.drawServers = function (refresh) {
-      var _this = this;
+    this.drawServers = function () {
       mode = 'servers';
       tree = null;
       servers = [];
-      infoDevices = [];
 
-      // 1. manually configured server
       var conf = serverAddress();
       if (conf) {
         servers.push({
@@ -573,7 +428,6 @@
         });
       }
 
-      // 2. native Tizen allshare devices
       if (window.serviceProvider) {
         try {
           var finder = window.serviceProvider.getDeviceFinder();
@@ -586,7 +440,6 @@
         }
       }
 
-      // 2b. Synology File Station API source (DSM login+password in settings)
       var scfg = synoConfig();
       if (scfg.enabled) {
         servers.push({
@@ -598,109 +451,15 @@
       }
 
       drawServerCards.call(this);
-      checkProxy(function (status) {
-        proxyStatus = status;
-        if (status === 'fail' && !proxyWarned) {
-          proxyWarned = true;
-          Lampa.Noty.show(translate('nas_media_proxy_unreachable'), { time: 10000 });
-        }
-        if (mode === 'servers') drawServerCards.call(_this);
-      });
-
-      // discovery through the local proxy (async, both run in parallel):
-      // SSDP finds DLNA servers, mDNS finds NAS devices themselves
-      if (proxyOrigin()) {
-        discovering = true;
-        scanning = true;
-        drawServerCards.call(this); // shows the scanning row
-
-        var pending = 2;
-        var okCount = 0;
-        var finish = function (ok) {
-          if (ok) okCount++;
-          if (--pending === 0) {
-            discovering = false;
-            scanning = false;
-            if (mode === 'servers') drawServerCards.call(_this);
-            if (refresh) {
-              if (okCount === 0) {
-                Lampa.Noty.show(translate('nas_media_scan_fail'), { time: 10000 });
-              } else {
-                Lampa.Noty.show(translate('nas_media_scan_done') + ' — DLNA: ' + servers.length +
-                  ', ' + translate('nas_media_devices') + ': ' + infoDevices.length, { time: 6000 });
-              }
-            }
-          }
-        };
-
-        discoverServers(function (found, ok) {
-          found.forEach(function (d) {
-            var existing = servers.find(function (s) { return s.address === d.address; });
-            if (existing) {
-              // enrich the configured card with the discovered name/control
-              if (d.name) existing.name = d.name + (d.model ? ' (' + d.model + ')' : '');
-              if (d.control) existing.control = d.control;
-              existing.source = 'discovered';
-            } else {
-              servers.push({
-                name: d.name + (d.model ? ' (' + d.model + ')' : ''),
-                address: d.address,
-                control: d.control,
-                source: 'discovered'
-              });
-            }
-          });
-          finish(ok);
-        }, refresh);
-
-        discoverDevices(function (devices, ok) {
-          mergeDevices(devices);
-          finish(ok);
-        }, refresh);
-      } else if (refresh) {
-        Lampa.Noty.show(translate('nas_media_no_proxy_hint'), { time: 8000 });
-      }
     };
-
-    /** Merge mDNS devices: enrich matching servers, collect the rest as info cards */
-    function mergeDevices(devices) {
-      (devices || []).forEach(function (dev) {
-        if (!dev || !dev.ip) return;
-        var match = servers.find(function (s) {
-          return s.address === dev.ip || s.address.indexOf(dev.ip + ':') === 0;
-        });
-        if (match) {
-          match.mdns = dev;
-          // rename only if the card still shows the raw address (SSDP didn't rename it)
-          if (match.name === match.address && dev.name) match.name = dev.name;
-        } else {
-          infoDevices.push(dev);
-        }
-      });
-    }
 
     function drawServerCards() {
       scroll.clear();
       scroll.reset();
 
-      if (mode === 'servers') {
-        // scan action as a list row — reliably clickable (head chips are not always focusable)
-        var scanRow = $('<div class="nas-media-scan-row selector"></div>');
-        scanRow.text('\u21BB ' + translate('nas_media_scan'));
-        scanRow.on('hover:enter', function () { self.drawServers(true); });
-        scanRow.on('hover:focus', function () { scroll.update(scanRow); });
-        scroll.append(scanRow);
-
-        if (scanning) {
-          scroll.append($('<div class="nas-media-scanning"></div>').text(translate('nas_media_scanning')));
-        }
-      }
-
-      if (!servers.length && !infoDevices.length) {
-        if (!discovering && !scanning) {
-          var empty = new Lampa.Empty({ descr: translate('nas_media_no_servers') });
-          scroll.append(empty.render(true));
-        }
+      if (!servers.length) {
+        var empty = new Lampa.Empty({ descr: translate('nas_media_no_servers') });
+        scroll.append(empty.render(true));
         drawHead();
         if (self.activity) self.activity.toggle();
         return;
@@ -709,10 +468,7 @@
       servers.forEach(function (server) {
         var item = Lampa.Template.js('nas_media_device');
         item.find('.nas-media-device__name').text(server.name);
-        var ipText = server.address;
-        var labels = server.mdns ? deviceServiceLabels(server.mdns) : [];
-        if (labels.length) ipText += ' · ' + labels.join(', ');
-        item.find('.nas-media-device__ip').text(ipText);
+        item.find('.nas-media-device__ip').text(server.address);
         item.on('hover:enter', function () {
           tree = {
             server: server,
@@ -729,32 +485,17 @@
         scroll.append(item);
       });
 
-      // mDNS devices without a DLNA server — info cards, not browsable
-      infoDevices.forEach(function (dev) {
-        var item = Lampa.Template.js('nas_media_device');
-        item.addClass('nas-media-device--info');
-        item.find('.nas-media-device__name').text(dev.name || dev.host || dev.ip);
-        var labels = deviceServiceLabels(dev);
-        item.find('.nas-media-device__ip').text((dev.ip || '') + (labels.length ? ' · ' + labels.join(', ') : ''));
-        item.on('hover:enter', function () {
-          Lampa.Noty.show(translate('nas_media_no_dlna') + (labels.length ? ' (' + labels.join(', ') + ')' : ''), { time: 5000 });
-        });
-        item.on('hover:focus', function () { scroll.update(item); });
-        scroll.append(item);
-      });
-
       drawHead();
       if (self.activity) self.activity.toggle();
     }
 
-    /* ----- folder browsing ----- */
+    /* ----- folder browsing (DLNA direct / Tizen native / Syno API) ----- */
 
     function displayFolder() {
       var current = tree.stack[tree.stack.length - 1];
       drawLoading(translate('loading'));
 
       if (tree.server.syno) {
-        // Synology File Station API
         synoList(current.id, function (err, items) {
           if (err) {
             Lampa.Noty.show(synoErrorText(err), { time: 10000 });
@@ -764,7 +505,6 @@
           drawFolder(items);
         });
       } else if (tree.server.native) {
-        // native Tizen allshare browse
         try {
           tree.server.native.browse(current.raw, 0, 100, function (elems) {
             drawFolder((elems || []).map(normalizeNative));
@@ -848,7 +588,6 @@
 
     function playOrShow(element, url) {
       if (element.kind === 'photo') {
-        // fullscreen photo viewer (back/esc closes it)
         if (photo) return;
         photo = document.createElement('img');
         photo.src = url;
@@ -865,10 +604,7 @@
       }
 
       if (element.kind === 'video' || element.kind === 'audio') {
-        var video = {
-          title: element.title,
-          url: url
-        };
+        var video = { title: element.title, url: url };
         Lampa.Player.play(video);
         Lampa.Player.playlist([video]);
         return;
@@ -898,18 +634,6 @@
         allItem.html(ICON.device + '<span></span>');
         allItem.find('span').text(translate('nas_media_all_devices') + '  ·  v' + VERSION);
         nav.push(allItem);
-
-        // manual rescan (bypasses the proxy discovery cache)
-        var scanBtn = $('<div class="nas-media-head__scan selector"></div>');
-        scanBtn.text('\u21BB ' + translate('nas_media_scan'));
-        scanBtn.on('hover:enter', function () { self.drawServers(true); });
-        nav.push(scanBtn);
-
-        // proxy connectivity status — self-diagnostics
-        var statusChip = $('<div class="nas-media-head__status"></div>');
-        if (proxyStatus === 'fail') statusChip.addClass('nas-media-head__status--fail');
-        statusChip.text(proxyStatusText());
-        nav.push(statusChip);
       }
 
       nav.forEach(function (el, i) {
@@ -1004,7 +728,10 @@
       body.append(scroll.render(true));
 
       head.empty();
-      head.append($('<div class="nas-media-head__device"></div>').html(ICON.device + '<span></span>').find('span').text(translate('nas_media_title')).end());
+      var titleChip = $('<div class="nas-media-head__device"></div>');
+      titleChip.html(ICON.device + '<span></span>');
+      titleChip.find('span').text(translate('nas_media_title'));
+      head.append(titleChip);
 
       runSearch(this);
       return this.render();
@@ -1023,7 +750,6 @@
       var queries = [object.search, object.search_one, object.search_two].filter(Boolean);
       var conf = serverAddress();
 
-      /** Fallback: fuzzy-search the Synology File Station root folder */
       function trySynoFallback() {
         if (!synoEnabled()) {
           showEmpty(translate('nas_media_no_results'));
@@ -1081,7 +807,6 @@
       });
     }
 
-    /** Walk a /-separated folder path from the DLNA root; cb(folderId or null). */
     function walkToFolder(control, path, cb) {
       var segments = String(path || '').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
       if (!segments.length) { cb('0'); return; }
@@ -1162,7 +887,6 @@
 
     this.start = function () {
       if (Lampa.Activity.active() && Lampa.Activity.active().activity !== this.activity) return;
-      var _this = this;
       Lampa.Controller.add('content', {
         invisible: true,
         toggle: function () {
@@ -1206,35 +930,26 @@
       nas_media_all_devices: {
         en: 'All devices', ru: 'Все устройства', uk: 'Усі пристрої', zh: '所有设备'
       },
-      nas_media_search_device: {
-        en: 'Searching DLNA servers...', ru: 'Поиск DLNA-серверов...', uk: 'Пошук DLNA-серверів...', zh: '正在搜索 DLNA 服务器...'
-      },
       nas_media_no_servers: {
-        en: 'No DLNA servers found. Check the server address in the plugin settings, or start the local proxy (127.0.0.1:9118).',
-        ru: 'DLNA-серверы не найдены. Проверьте адрес сервера в настройках плагина или запустите локальный прокси (127.0.0.1:9118).',
-        uk: 'DLNA-сервери не знайдено. Перевірте адресу сервера в налаштуваннях плагіна або запустіть локальний проксі (127.0.0.1:9118).',
-        zh: '未找到 DLNA 服务器。请检查插件设置中的服务器地址，或启动本地代理 (127.0.0.1:9118)。'
+        en: 'No sources configured. Set the DLNA server address or Synology username/password in the plugin settings.',
+        ru: 'Источники не настроены. Укажите адрес DLNA-сервера или логин/пароль Synology в настройках плагина.',
+        uk: 'Джерела не налаштовано. Вкажіть адресу DLNA-сервера або логін/пароль Synology в налаштуваннях плагіна.',
+        zh: '未配置来源。请在插件设置中填写 DLNA 服务器地址或 Synology 用户名/密码。'
       },
       nas_media_connect_fail: {
-        en: 'Failed to connect to the DLNA server. Check the server address in the plugin settings.',
-        ru: 'Не удалось подключиться к DLNA-серверу. Проверьте адрес сервера в настройках плагина.',
-        uk: 'Не вдалося підключитися до DLNA-сервера. Перевірте адресу сервера в налаштуваннях плагіна.',
-        zh: '无法连接到 DLNA 服务器。请检查插件设置中的服务器地址。'
-      },
-      nas_media_connect_fail_proxy: {
-        en: 'Failed to connect. Is the local proxy running (127.0.0.1:9118)?',
-        ru: 'Не удалось подключиться. Запущен ли локальный прокси (127.0.0.1:9118)?',
-        uk: 'Не вдалося підключитися. Чи запущено локальний проксі (127.0.0.1:9118)?',
-        zh: '连接失败。本地代理是否正在运行 (127.0.0.1:9118)？'
+        en: 'Failed to connect to the NAS. Check the address in the plugin settings (DLNA port is 50001, DSM is http://NAS:5000).',
+        ru: 'Не удалось подключиться к NAS. Проверьте адрес в настройках плагина (порт DLNA — 50001, DSM — http://NAS:5000).',
+        uk: 'Не вдалося підключитися до NAS. Перевірте адресу в налаштуваннях плагіна (порт DLNA — 50001, DSM — http://NAS:5000).',
+        zh: '无法连接到 NAS。请检查插件设置中的地址（DLNA 端口为 50001，DSM 为 http://NAS:5000）。'
       },
       nas_media_empty_folder: {
         en: 'Folder is empty', ru: 'Папка пуста', uk: 'Папка порожня', zh: '文件夹为空'
       },
       nas_media_no_server: {
-        en: 'Set the DLNA server address in the plugin settings',
-        ru: 'Укажите адрес DLNA-сервера в настройках плагина',
-        uk: 'Вкажіть адресу DLNA-сервера в налаштуваннях плагіна',
-        zh: '请在插件设置中填写 DLNA 服务器地址'
+        en: 'Set the DLNA server address or Synology credentials in the plugin settings',
+        ru: 'Укажите адрес DLNA-сервера или данные Synology в настройках плагина',
+        uk: 'Вкажіть адресу DLNA-сервера або дані Synology в налаштуваннях плагіна',
+        zh: '请在插件设置中填写 DLNA 服务器地址或 Synology 凭据'
       },
       nas_media_folder_not_found: {
         en: 'Folder not found:', ru: 'Папка не найдена:', uk: 'Папку не знайдено:', zh: '找不到文件夹:'
@@ -1247,42 +962,6 @@
       },
       nas_media_unsupported: {
         en: 'Unsupported file type', ru: 'Неподдерживаемый тип файла', uk: 'Непідтримуваний тип файлу', zh: '不支持的文件类型'
-      },
-      nas_media_scan: {
-        en: 'Scan', ru: 'Сканировать', uk: 'Сканувати', zh: '扫描'
-      },
-      nas_media_no_dlna: {
-        en: 'No DLNA Media Server detected on this device',
-        ru: 'На этом устройстве не обнаружен DLNA-медиасервер',
-        uk: 'На цьому пристрої не виявлено DLNA-медіасервер',
-        zh: '在此设备上未检测到 DLNA 媒体服务器'
-      },
-      nas_media_scanning: {
-        en: 'Scanning network…', ru: 'Сканирование сети…', uk: 'Сканування мережі…', zh: '正在扫描网络…'
-      },
-      nas_media_scan_done: {
-        en: 'Scan complete', ru: 'Сканирование завершено', uk: 'Сканування завершено', zh: '扫描完成'
-      },
-      nas_media_scan_fail: {
-        en: 'Scan failed — local proxy unreachable. Is it running (127.0.0.1:9118)? Also check the browser local-network permission for this site.',
-        ru: 'Сканирование не удалось — локальный прокси недоступен. Запущен ли он (127.0.0.1:9118)? Проверьте разрешение браузера на доступ к локальной сети для этого сайта.',
-        uk: 'Сканування не вдалося — локальний проксі недоступний. Чи запущено його (127.0.0.1:9118)? Перевірте дозвіл браузера на доступ до локальної мережі для цього сайту.',
-        zh: '扫描失败 — 本地代理不可达。代理是否正在运行 (127.0.0.1:9118)？请检查浏览器对本网站的本地网络权限。'
-      },
-      nas_media_proxy_unreachable: {
-        en: 'Local proxy unreachable (127.0.0.1:9118). Start it (start_proxy.bat) and allow local network access for this site in the browser settings.',
-        ru: 'Локальный прокси недоступен (127.0.0.1:9118). Запустите его (start_proxy.bat) и разрешите этому сайту доступ к локальной сети в настройках браузера.',
-        uk: 'Локальний проксі недоступний (127.0.0.1:9118). Запустіть його (start_proxy.bat) і дозвольте цьому сайту доступ до локальної мережі в налаштуваннях браузера.',
-        zh: '本地代理不可达 (127.0.0.1:9118)。请启动它 (start_proxy.bat) 并在浏览器设置中允许本网站访问本地网络。'
-      },
-      nas_media_no_proxy_hint: {
-        en: 'Discovery needs the local proxy — set the proxy address in the plugin settings',
-        ru: 'Для поиска нужен локальный прокси — укажите адрес прокси в настройках плагина',
-        uk: 'Для пошуку потрібен локальний проксі — вкажіть адресу проксі в налаштуваннях плагіна',
-        zh: '发现功能需要本地代理 — 请在插件设置中填写代理地址'
-      },
-      nas_media_devices: {
-        en: 'devices', ru: 'устройства', uk: 'пристрої', zh: '设备'
       },
       nas_media_syno_error: {
         en: 'Synology API error', ru: 'Ошибка API Synology', uk: 'Помилка API Synology', zh: 'Synology API 错误'
@@ -1299,7 +978,7 @@
       type: 'plugin',
       version: VERSION,
       name: 'NAS Media',
-      description: 'DLNA/UPnP browser + NAS title search (merged plugin)',
+      description: 'DLNA direct + Synology File Station API browser for Lampa',
       component: PLUGIN_ID
     };
 
@@ -1361,14 +1040,6 @@
       '.nas-media-head__device>svg{width:1.5em !important;height:1.5em !important;margin-right:1em;vertical-align:middle;opacity:.5}' +
       '.nas-media-head__split{padding:0;margin:0;overflow:inherit}' +
       '.nas-media-head__split::before{content:"";display:block;width:.3em;height:.3em;border-right:.2em solid #fff;border-bottom:.2em solid #fff;transform:rotate(-45deg);opacity:.5;margin-top:.15em}' +
-      '.nas-media-head__scan{background-color:#2f4f2f;font-weight:600}' +
-      '.nas-media-head__status{background-color:#333;font-size:1em;opacity:.85}' +
-      '.nas-media-head__status--fail{background-color:#5f2f2f;opacity:1}' +
-      '.nas-media-scan-row{padding:1.2em 1.5em;font-size:1.3em;font-weight:600;color:#9fd67f}' +
-      '.nas-media-scan-row.focus,.nas-media-scan-row.hover{background-color:#2f4f2f;border-radius:.5em}' +
-      '.nas-media-scanning{padding:1em 1.5em;font-size:1.2em;opacity:.7}' +
-      '.nas-media-device--info{opacity:.55}' +
-      '.nas-media-device--info .nas-media-device__body{background-color:#333}' +
       '.nas-media-device{float:left;width:33.3%;padding:1.5em;line-height:1.4}' +
       '.nas-media-device__body{background-color:#404040;border-radius:1em;padding:1.5em;position:relative;min-height:12.5em}' +
       '.nas-media-device__name{font-weight:600;font-size:1.4em;margin-bottom:.4em;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}' +
@@ -1393,7 +1064,6 @@
     Lampa.Component.add(PLUGIN_ID + '_search', SearchComponent);
 
     function add() {
-      // settings page
       if (Lampa.SettingsApi) {
         Lampa.SettingsApi.addComponent({
           component: PLUGIN_ID + '_config',
@@ -1403,12 +1073,7 @@
         Lampa.SettingsApi.addParam({
           component: PLUGIN_ID + '_config',
           param: { name: 'nas_media_server', type: 'input', placeholder: '', values: '', default: '192.168.1.130:50001' },
-          field: { name: 'DLNA server address:port', description: 'For example, 192.168.1.130:50001' }
-        });
-        Lampa.SettingsApi.addParam({
-          component: PLUGIN_ID + '_config',
-          param: { name: 'nas_media_proxy', type: 'input', placeholder: '', values: '', default: '' },
-          field: { name: 'Proxy address (optional)', description: 'Leave EMPTY for direct DLNA (TV/box). Only for desktop browsers: e.g. 127.0.0.1:9118/proxy' }
+          field: { name: 'DLNA server address:port', description: 'For example, 192.168.1.130:50001 (DLNA Media Server port, not the DSM port)' }
         });
         Lampa.SettingsApi.addParam({
           component: PLUGIN_ID + '_config',
@@ -1418,7 +1083,7 @@
         Lampa.SettingsApi.addParam({
           component: PLUGIN_ID + '_config',
           param: { name: 'nas_syno_address', type: 'input', placeholder: '', values: '', default: 'http://192.168.1.130:5000' },
-          field: { name: 'Synology DSM address (File Station API)', description: 'e.g. http://192.168.1.130:5000 — active when username+password are set' }
+          field: { name: 'Synology DSM address (File Station API)', description: 'Use http://NAS:5000 — active when username+password are set' }
         });
         Lampa.SettingsApi.addParam({
           component: PLUGIN_ID + '_config',
@@ -1455,7 +1120,7 @@
       $('.menu .menu__list').eq(0).append(button);
       $('body').append(Lampa.Template.get(PLUGIN_ID + '_style', {}, true));
 
-      // full-card "NAS" button (from the Synology NAS plugin)
+      // full-card "NAS" button
       Lampa.Listener.follow('full', function (e) {
         if (e.type !== 'complite') return;
         var render = e.object.activity.render();

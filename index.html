@@ -19,57 +19,57 @@
   a{color:#7fb2e8}
   .step{margin:.6em 0}
   .note{background:#2a2d2f;border-left:3px solid #9fd67f;padding:.8em 1em;border-radius:0 .4em .4em 0;margin:1em 0}
+  .warn{background:#2a2d2f;border-left:3px solid #e8b04f;padding:.8em 1em;border-radius:0 .4em .4em 0;margin:1em 0}
 </style>
 </head>
 <body>
-<h1>NAS Media <span class="badge">Lampa plugin</span></h1>
-<p class="sub">DLNA/UPnP media browser + NAS title search for <a href="https://lampa.mx">Lampa</a> — merged from the DLNA (cub.red), SynoDLNA and Synology NAS (and7ey) plugins.</p>
+<h1>NAS Media <span class="badge">Lampa plugin · v2</span></h1>
+<p class="sub">DLNA direct + Synology File Station API for <a href="https://lampa.mx">Lampa</a> — no proxy, no helper service. The plugin talks straight to your NAS. Merged from the DLNA (cub.red), SynoDLNA and Synology NAS (and7ey) plugins.</p>
+
+<h2>Sources</h2>
+<table>
+<tr><th>Source</th><th>How it works</th><th>Credentials</th></tr>
+<tr><td><b>DLNA direct</b></td><td>UPnP SOAP browsing straight to the NAS (default <code>192.168.1.130:50001</code>), media streamed directly from the NAS</td><td>none</td></tr>
+<tr><td><b>Syno API</b></td><td>Synology File Station: login (SID session), folder browsing, streaming URLs</td><td>DSM username + password</td></tr>
+<tr><td><b>Full-card search</b></td><td>"NAS" button on movie pages — fuzzy title matching (Levenshtein + transliteration), top-10 results; DLNA first, Syno as fallback</td><td>depends on source</td></tr>
+</table>
 
 <h2>Features</h2>
 <ul>
-  <li><b>Automatic discovery, zero configuration</b> — SSDP multicast on all interfaces + subnet sweep finds DLNA servers; mDNS/DNS-SD finds NAS devices themselves (model, SMB/DSM services) even when DLNA is off; manual <b>Scan</b> button + native Samsung allshare on Tizen</li>
-  <li><b>Folder browsing</b> — UPnP ContentDirectory over SOAP, breadcrumb navigation, folders first, then files</li>
-  <li><b>Video &amp; audio playback</b> — straight from the NAS, with Range/seek support through the proxy</li>
-  <li><b>Photo viewer</b> — fullscreen image overlay, Back/Esc closes it</li>
-  <li><b>File info</b> — resolution, duration and human-readable size on every file row</li>
-  <li><b>Full-card "NAS" button</b> — on any movie/series page, fuzzy-matches the title against video files in a configured NAS folder (Levenshtein distance + release-tag cleaning + Cyrillic transliteration), top-10 results with watched marks and continue-watching timeline</li>
+  <li>Server list: DLNA card + Syno API card (when DSM credentials are set) + native Samsung allshare on Tizen</li>
+  <li>Folder browsing with breadcrumbs, folders first then files</li>
+  <li>Video &amp; audio playback directly from the NAS, photo fullscreen viewer</li>
+  <li>File info: resolution · duration · size</li>
+  <li>Watched marks, continue-watching timeline, favorites history</li>
+  <li>Visible error notifications — nothing fails silently</li>
+  <li>Multilingual UI — en, ru, uk, zh</li>
 </ul>
 
 <h2>Install</h2>
-<div class="step">1. <b>Run the local proxy</b> on the machine where the browser runs (required: the NAS sends no CORS headers, so browsers cannot reach it directly):</div>
-<pre><code>node proxy/nas_proxy.js        # or double-click start_proxy.bat on Windows</code></pre>
-<div class="step">2. In Lampa open <b>Settings → Extensions (Plugins) → Add</b>, accept the rules and paste the plugin URL:</div>
-<pre><code>https://T-REX-XP.github.io/lampa-nas-media/nas_media.js</code></pre>
-<div class="step">3. Open <b>NAS Media</b> in the main menu — your DLNA servers appear (configured + discovered).</div>
-<div class="step">4. Optional: on any movie card a <b>NAS</b> button appears next to the torrent button — set the search folder in <b>Settings → NAS Media</b>.</div>
-
-<div class="note">Keep the proxy running while using the plugin. It listens on <code>127.0.0.1:9118</code> by default and only forwards to private/LAN hosts.</div>
+<div class="step">1. In Lampa open <b>Settings → Extensions (Plugins) → Add</b>, accept the rules and paste:</div>
+<pre><code>https://t-rex-xp.github.io/lampa-nas-media/nas_media.js</code></pre>
+<div class="step">2. <b>Fully restart Lampa</b> (plugins load at app start).</div>
+<div class="step">3. Open <b>NAS Media</b> in the main menu → DLNA card and (with credentials) Syno API card.</div>
 
 <h2>Settings (Lampa → Settings → NAS Media)</h2>
 <table>
 <tr><th>Parameter</th><th>Default</th><th>Description</th></tr>
-<tr><td><code>nas_media_server</code></td><td><code>192.168.1.130:50001</code></td><td>DLNA server host:port (Synology Media Server default port is 50001)</td></tr>
-<tr><td><code>nas_media_proxy</code></td><td><code>127.0.0.1:9118/proxy</code></td><td>Local proxy base URL — leave empty for direct connection (Tizen/webOS)</td></tr>
-<tr><td><code>nas_media_folder</code></td><td><code></code> (root)</td><td>Folder path for the full-card search, /-separated from the DLNA root, e.g. <code>Video</code></td></tr>
+<tr><td><code>nas_media_server</code></td><td><code>192.168.1.130:50001</code></td><td>DLNA server host:port — <b>50001</b>, not the DSM port 5000/5001</td></tr>
+<tr><td><code>nas_media_folder</code></td><td><code></code> (root)</td><td>Folder path for the full-card search, /-separated from the DLNA root</td></tr>
+<tr><td><code>nas_syno_address</code></td><td><code>http://192.168.1.130:5000</code></td><td>DSM address — use <b>http://…:5000</b>, not https :5001 (self-signed certificate)</td></tr>
+<tr><td><code>nas_syno_user</code> / <code>nas_syno_pass</code></td><td><code></code> (disabled)</td><td>DSM credentials — enables the Syno API source (stored locally in Lampa)</td></tr>
+<tr><td><code>nas_syno_root</code></td><td><code>/</code></td><td>File Station path to browse first, e.g. <code>/</code> or <code>/video</code></td></tr>
 </table>
 
 <h2>Requirements</h2>
 <ul>
-  <li>Lampa (any platform; browser use requires the local proxy)</li>
-  <li>DLNA/UPnP Media Server enabled on the NAS (Synology: <i>Media Server</i> package)</li>
-  <li>Node.js for the local proxy (any recent version, no dependencies)</li>
+  <li>Lampa on a <b>TV/box</b> (Android TV, Tizen, webOS) — their WebViews allow direct connections to the NAS</li>
+  <li>DLNA/UPnP <b>Media Server</b> package enabled on the NAS (default port 50001)</li>
+  <li>DSM account for the optional Syno API source (File Station is built into DSM)</li>
 </ul>
 
-<h2>Proxy endpoints</h2>
-<table>
-<tr><th>Endpoint</th><th>Description</th></tr>
-<tr><td><code>GET /health</code></td><td>Health check</td></tr>
-<tr><td><code>GET /discover[?host=x.x.x.x][&amp;sweep=1][&amp;refresh=1]</code></td><td>SSDP discovery of DLNA servers (JSON): multicast on <i>every</i> interface + optional subnet sweep — zero-config even where multicast is filtered</td></tr>
-<tr><td><code>GET /devices[?host=x.x.x.x][&amp;refresh=1]</code></td><td>mDNS/DNS-SD discovery of NAS devices (JSON): name, ip, model, advertised services (SMB, DSM web, ...). Multicast + unicast sweep (responders answer unicast queries on port 5353)</td></tr>
-<tr><td><code>ANY /proxy/&lt;target-url&gt;</code></td><td>CORS + Private-Network-Access forward proxy (target raw or URL-encoded); Range headers forwarded for video seeking</td></tr>
-<tr><td><code>GET /nas_media.js</code></td><td>Serves the plugin locally (alternative to this HTTPS URL)</td></tr>
-</table>
-<p>Proxy env: <code>PORT</code> (9118), <code>HOST</code> (127.0.0.1), <code>ALLOW_ALL=1</code> to allow non-private targets.</p>
+<div class="warn"><b>No automatic discovery:</b> browsers cannot send UDP (SSDP/mDNS), so network discovery would require a helper service. Enter the NAS address once in settings — it is prefilled with defaults. On Tizen, native allshare discovery still works.</div>
+<div class="warn"><b>PC browsers block direct NAS calls</b> (CORS + local-network permission) — use this plugin on a TV/box, not in a desktop browser tab on a public site.</div>
 
 <h2>Credits</h2>
 <p>Merged from <b>DLNA</b> by cub.red, <b>SynoDLNA</b> and <b>Synology NAS</b> by and7ey. Built for Lampa.</p>
