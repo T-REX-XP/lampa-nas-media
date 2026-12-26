@@ -605,7 +605,7 @@ const server = http.createServer((req, res) => {
 
   const start = Date.now();
   res.on('finish', () => {
-    console.log(`${req.method} ${pathname.slice(0, 90)} -> ${res.statusCode} (${Date.now() - start}ms)`);
+    console.log(`${req.method} ${req.url.slice(0, 110)} -> ${res.statusCode} (${Date.now() - start}ms)`);
   });
 
   // CORS preflight (incl. Chrome Private Network Access)

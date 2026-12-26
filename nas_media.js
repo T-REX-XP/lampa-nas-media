@@ -24,7 +24,7 @@
   'use strict';
 
   var PLUGIN_ID = 'nas_media';
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
 
   /* ================= configuration helpers ================= */
 
@@ -646,7 +646,7 @@
       } else {
         var allItem = $('<div class="nas-media-head__device"></div>');
         allItem.html(ICON.device + '<span></span>');
-        allItem.find('span').text(translate('nas_media_all_devices'));
+        allItem.find('span').text(translate('nas_media_all_devices') + '  ·  v' + VERSION);
         nav.push(allItem);
 
         // manual rescan (bypasses the proxy discovery cache)
